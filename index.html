@@ -1,0 +1,442 @@
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>Porzellan-Chaos VR</title>
+<style>
+    html, body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+        font-family: "Segoe UI", Roboto, Arial, sans-serif;
+        color: #fff;
+    }
+    #ui {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(circle at 50% 30%, rgba(0,0,0,0.6), rgba(0,0,0,0.95));
+        z-index: 20;
+        flex-direction: column;
+        text-align: center;
+    }
+    #ui h1 {
+        font-size: 3rem;
+        margin: 0.2em 0;
+        letter-spacing: 2px;
+        text-shadow: 0 0 20px #79cfff;
+    }
+    #ui p {
+        max-width: 600px;
+        line-height: 1.4;
+        font-size: 1.1rem;
+        opacity: 0.85;
+    }
+    #ui button {
+        margin-top: 1.5rem;
+        padding: 1rem 2.5rem;
+        font-size: 1.3rem;
+        border: none;
+        border-radius: 8px;
+        cursor: pointer;
+        background: linear-gradient(135deg, #6ec6ff, #2196f3);
+        color: #fff;
+        box-shadow: 0 0 20px #2196f3aa;
+        transition: transform .15s ease;
+    }
+    #ui button:hover { transform: scale(1.05); }
+    #hud {
+        position: absolute;
+        top: 20px;
+        left: 20px;
+        z-index: 10;
+        font-size: 1.4rem;
+        text-shadow: 0 0 10px #000;
+        user-select: none;
+    }
+    #hud span { display: block; margin-bottom: 0.3em; }
+    #crosshair {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 20px;
+        height: 20px;
+        margin-left: -10px;
+        margin-top: -10px;
+        pointer-events: none;
+        z-index: 5;
+        opacity: 0.7;
+    }
+    #crosshair::before, #crosshair::after {
+        content: '';
+        position: absolute;
+        background: #fff;
+    }
+    #crosshair::before { width: 2px; height: 20px; left: 9px; top: 0; }
+    #crosshair::after { width: 20px; height: 2px; left: 0; top: 9px; }
+    canvas { display: block; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+    "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="ui">
+    <h1>Porzellan-Chaos</h1>
+    <p>Schieße auf wertvolle Vasen und Teller, die auf instabilen Regalen gestapelt sind – wie auf dem Jahrmarkt! <br>Spiele in VR (Meta Quest 3) oder am Desktop. Zerbrich so viel Porzellan wie möglich in 60 Sekunden.</p>
+    <button id="startBtn">Spiel starten</button>
+    <p style="font-size:0.9rem;opacity:0.6;margin-top:2rem;">Tipp: Im VR-Modus den Trigger benutzen. Am Desktop mit Maus klicken.</p>
+</div>
+<div id="hud" style="display:none;">
+    <span id="scoreEl">Punkte: 0</span>
+    <span id="timeEl">Zeit: 60</span>
+</div>
+<div id="crosshair" style="display:none;"></div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+import * as CANNON from 'cannon-es';
+
+let scene, camera, renderer, world;
+let clock = new THREE.Clock();
+let score = 0, timeLeft = 60;
+let gameRunning = false;
+let objects = [];
+let projectiles = [];
+let audioCtx;
+let shootSound, breakSound;
+let controller1, controller2, controllerGrip1, controllerGrip2;
+let raycaster = new THREE.Raycaster();
+let tempMatrix = new THREE.Matrix4();
+
+const ui = document.getElementById('ui');
+const startBtn = document.getElementById('startBtn');
+const hud = document.getElementById('hud');
+const scoreEl = document.getElementById('scoreEl');
+const timeEl = document.getElementById('timeEl');
+const crosshair = document.getElementById('crosshair');
+
+init();
+
+function init() {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x111122);
+
+    camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 1.6, 3);
+
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.xr.enabled = true;
+    document.body.appendChild(renderer.domElement);
+    document.body.appendChild(VRButton.createButton(renderer));
+
+    const ambient = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
+    scene.add(ambient);
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLight.position.set(5, 10, 7);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(2048, 2048);
+    scene.add(dirLight);
+
+    const cubeLoader = new THREE.CubeTextureLoader();
+    const skybox = cubeLoader.load([
+        'https://threejs.org/examples/textures/cube/Bridge2/posx.jpg',
+        'https://threejs.org/examples/textures/cube/Bridge2/negx.jpg',
+        'https://threejs.org/examples/textures/cube/Bridge2/posy.jpg',
+        'https://threejs.org/examples/textures/cube/Bridge2/negy.jpg',
+        'https://threejs.org/examples/textures/cube/Bridge2/posz.jpg',
+        'https://threejs.org/examples/textures/cube/Bridge2/negz.jpg'
+    ]);
+    scene.background = skybox;
+    scene.environment = skybox;
+
+    world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+    world.broadphase = new CANNON.SAPBroadphase(world);
+    world.allowSleep = true;
+
+    const groundShape = new CANNON.Plane();
+    const groundBody = new CANNON.Body({ mass: 0 });
+    groundBody.addShape(groundShape);
+    groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+    world.addBody(groundBody);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.9 });
+    const groundMesh = new THREE.Mesh(new THREE.PlaneGeometry(20, 20), groundMat);
+    groundMesh.rotation.x = -Math.PI / 2;
+    groundMesh.receiveShadow = true;
+    scene.add(groundMesh);
+
+    buildShelves();
+
+    setupControllers();
+
+    window.addEventListener('resize', onWindowResize);
+    startBtn.addEventListener('click', startGame);
+    window.addEventListener('mousedown', onMouseShoot);
+    renderer.setAnimationLoop(animate);
+
+    initAudio();
+}
+
+function initAudio() {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    shootSound = () => {
+        const o = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        o.type = 'square';
+        o.frequency.setValueAtTime(600, audioCtx.currentTime);
+        o.frequency.exponentialRampToValueAtTime(200, audioCtx.currentTime + 0.1);
+        g.gain.setValueAtTime(0.2, audioCtx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.1);
+        o.connect(g).connect(audioCtx.destination);
+        o.start(); o.stop(audioCtx.currentTime + 0.12);
+    };
+    breakSound = () => {
+        const bufferSize = 2 * audioCtx.sampleRate;
+        const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+        const output = buffer.getChannelData(0);
+        for (let i = 0; i < bufferSize; i++) {
+            output[i] = Math.random() * 2 - 1;
+        }
+        const source = audioCtx.createBufferSource();
+        source.buffer = buffer;
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = 'highpass';
+        filter.frequency.value = 800;
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(0.5, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.3);
+        source.connect(filter).connect(gain).connect(audioCtx.destination);
+        source.start();
+        source.stop(audioCtx.currentTime + 0.3);
+    };
+}
+
+function createPorcelainMaterial(color=0xffffff) {
+    return new THREE.MeshPhysicalMaterial({
+        color: color,
+        metalness: 0.0,
+        roughness: 0.1,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.05,
+        reflectivity: 0.9,
+        envMapIntensity: 1.2
+    });
+}
+
+function createVaseGeometry() {
+    const points = [];
+    for (let i = 0; i < 10; i++) {
+        const t = i / 9;
+        const r = 0.04 + 0.06 * Math.sin(Math.PI * t) + (t > 0.8 ? 0.02 : 0);
+        points.push(new THREE.Vector2(r, t * 0.3));
+    }
+    return new THREE.LatheGeometry(points, 32);
+}
+function createPlateGeometry() {
+    const points = [];
+    points.push(new THREE.Vector2(0.001, 0));
+    points.push(new THREE.Vector2(0.15, 0.01));
+    points.push(new THREE.Vector2(0.14, 0.025));
+    points.push(new THREE.Vector2(0.0, 0.025));
+    return new THREE.LatheGeometry(points, 32);
+}
+
+function buildShelves() {
+    const shelfMaterial = new THREE.MeshStandardMaterial({ color: 0x8b5a2b, roughness: 0.8 });
+    const shelfPositions = [1.0, 1.6, 2.2];
+    shelfPositions.forEach((y, idx) => {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.05, 0.45), shelfMaterial);
+        mesh.position.set(0, y, -1.5);
+        mesh.castShadow = mesh.receiveShadow = true;
+        scene.add(mesh);
+        const shape = new CANNON.Box(new CANNON.Vec3(1.1, 0.025, 0.225));
+        const body = new CANNON.Body({ mass: 0, shape });
+        body.position.set(0, y, -1.5);
+        world.addBody(body);
+        for (let i = 0; i < 6; i++) {
+            const isVase = Math.random() > 0.5;
+            const geo = isVase ? createVaseGeometry() : createPlateGeometry();
+            const color = isVase ? 0xfafafa : 0xfefefe;
+            const mat = createPorcelainMaterial(color);
+            const meshObj = new THREE.Mesh(geo, mat);
+            meshObj.castShadow = true;
+            meshObj.position.set((Math.random() - 0.5) * 1.8, y + 0.2 + i * 0.02, -1.5 + (Math.random() - 0.5) * 0.2);
+            scene.add(meshObj);
+            let shapeObj;
+            if (isVase) {
+                shapeObj = new CANNON.Cylinder(0.07, 0.05, 0.3, 12);
+            } else {
+                shapeObj = new CANNON.Cylinder(0.15, 0.15, 0.025, 16);
+            }
+            const bodyObj = new CANNON.Body({ mass: 0.5, shape: shapeObj });
+            bodyObj.position.copy(meshObj.position);
+            bodyObj.quaternion.setFromEuler(0, Math.random() * Math.PI * 2, 0);
+            bodyObj.angularDamping = 0.2;
+            bodyObj.linearDamping = 0.1;
+            bodyObj.userData = { mesh: meshObj, broken: false, type: isVase ? 'vase' : 'plate', points: isVase ? 15 : 10 };
+            bodyObj.addEventListener('collide', (e) => {
+                const impact = e.contact.getImpactVelocityAlongNormal();
+                if (!bodyObj.userData.broken && impact > 2.5) {
+                    breakObject(bodyObj);
+                }
+            });
+            world.addBody(bodyObj);
+            objects.push(bodyObj);
+        }
+    });
+}
+
+function breakObject(body) {
+    if (body.userData.broken) return;
+    body.userData.broken = true;
+    breakSound();
+    score += body.userData.points;
+    scoreEl.textContent = 'Punkte: ' + score;
+    const pos = body.position;
+    scene.remove(body.userData.mesh);
+    for (let i = 0; i < 12; i++) {
+        const shardGeo = new THREE.TetrahedronGeometry(0.04 + Math.random() * 0.03);
+        const shardMat = createPorcelainMaterial();
+        const shardMesh = new THREE.Mesh(shardGeo, shardMat);
+        shardMesh.position.set(pos.x, pos.y, pos.z);
+        shardMesh.castShadow = true;
+        scene.add(shardMesh);
+        const shardShape = new CANNON.Box(new CANNON.Vec3(0.03, 0.03, 0.03));
+        const shardBody = new CANNON.Body({ mass: 0.1, shape: shardShape });
+        shardBody.position.set(pos.x, pos.y, pos.z);
+        shardBody.velocity.set((Math.random() - 0.5) * 5, Math.random() * 5, (Math.random() - 0.5) * 5);
+        world.addBody(shardBody);
+        shardBody.userData = { mesh: shardMesh, life: 3 };
+        projectiles.push(shardBody);
+    }
+    world.removeBody(body);
+}
+
+function setupControllers() {
+    controller1 = renderer.xr.getController(0);
+    controller1.addEventListener('selectstart', () => shootFromController(controller1));
+    scene.add(controller1);
+    controller2 = renderer.xr.getController(1);
+    controller2.addEventListener('selectstart', () => shootFromController(controller2));
+    scene.add(controller2);
+    const controllerModelFactory = new XRControllerModelFactory();
+    controllerGrip1 = renderer.xr.getControllerGrip(0);
+    controllerGrip1.add(controllerModelFactory.createControllerModel(controllerGrip1));
+    scene.add(controllerGrip1);
+    controllerGrip2 = renderer.xr.getControllerGrip(1);
+    controllerGrip2.add(controllerModelFactory.createControllerModel(controllerGrip2));
+    scene.add(controllerGrip2);
+}
+
+function shootFromController(controller) {
+    if (!gameRunning) return;
+    const position = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    controller.getWorldPosition(position);
+    controller.getWorldDirection(direction);
+    direction.multiplyScalar(-1);
+    shoot(position, direction);
+}
+
+function onMouseShoot(event) {
+    if (!gameRunning || renderer.xr.isPresenting) return;
+    const position = new THREE.Vector3();
+    camera.getWorldPosition(position);
+    const direction = new THREE.Vector3();
+    camera.getWorldDirection(direction);
+    shoot(position, direction);
+}
+
+function shoot(origin, direction) {
+    shootSound();
+    const ballGeo = new THREE.SphereGeometry(0.04, 16, 16);
+    const ballMat = new THREE.MeshStandardMaterial({ color: 0xffdd55, emissive: 0x442200 });
+    const ballMesh = new THREE.Mesh(ballGeo, ballMat);
+    ballMesh.position.copy(origin);
+    ballMesh.castShadow = true;
+    scene.add(ballMesh);
+    const ballShape = new CANNON.Sphere(0.04);
+    const ballBody = new CANNON.Body({ mass: 1, shape: ballShape });
+    ballBody.position.set(origin.x, origin.y, origin.z);
+    ballBody.velocity.set(direction.x * 12, direction.y * 12, direction.z * 12);
+    ballBody.userData = { mesh: ballMesh, life: 5 };
+    world.addBody(ballBody);
+    projectiles.push(ballBody);
+}
+
+function startGame() {
+    ui.style.display = 'none';
+    hud.style.display = 'block';
+    crosshair.style.display = renderer.xr.isPresenting ? 'none' : 'block';
+    gameRunning = true;
+    score = 0;
+    timeLeft = 60;
+    scoreEl.textContent = 'Punkte: 0';
+    timeEl.textContent = 'Zeit: 60';
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    setTimeout(endGame, 60000);
+}
+
+function endGame() {
+    gameRunning = false;
+    hud.style.display = 'none';
+    crosshair.style.display = 'none';
+    ui.style.display = 'flex';
+    ui.querySelector('h1').textContent = 'Spiel vorbei!';
+    ui.querySelector('p').innerHTML = `Dein Ergebnis: <strong>${score} Punkte</strong><br>Zerbrich noch mehr Porzellan!`;
+    startBtn.textContent = 'Nochmal spielen';
+    objects.forEach(b => {
+        world.removeBody(b);
+        if (b.userData.mesh) scene.remove(b.userData.mesh);
+    });
+    objects = [];
+    buildShelves();
+}
+
+function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function animate() {
+    const dt = clock.getDelta();
+    if (gameRunning) {
+        world.step(1 / 60, dt, 3);
+        objects.forEach(b => {
+            if (b.userData.mesh) {
+                b.userData.mesh.position.copy(b.position);
+                b.userData.mesh.quaternion.copy(b.quaternion);
+            }
+        });
+        projectiles.forEach((b, i) => {
+            b.userData.mesh.position.copy(b.position);
+            b.userData.mesh.quaternion.copy(b.quaternion);
+            b.userData.life -= dt;
+            if (b.userData.life <= 0) {
+                scene.remove(b.userData.mesh);
+                world.removeBody(b);
+                projectiles.splice(i, 1);
+            }
+        });
+        timeLeft -= dt;
+        timeEl.textContent = 'Zeit: ' + Math.max(0, Math.floor(timeLeft));
+    }
+    renderer.render(scene, camera);
+}
+</script>
+</body>
+</html>
